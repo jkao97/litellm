@@ -1012,7 +1012,7 @@ async def get_filtered_server_tools(
         tools: Final = page.tools
         filtered_tools = filter_tools_by_allowed_tools(tools, server)
 
-        with CatalogEntitlements.without_snapshot():
+        with CatalogEntitlements().bind():
             filtered_tools = await filter_tools_by_key_team_permissions(
                 tools=filtered_tools,
                 server_id=server.server_id,

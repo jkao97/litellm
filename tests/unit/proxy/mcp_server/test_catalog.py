@@ -215,11 +215,13 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
 
 
 @pytest.mark.asyncio
-async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_catalog_filters_each_server_with_one_team_policy_read_after_its_own_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    server_ids: Final = ("alpha", "beta")
+    server_ids: Final = ("fast", "slow")
     initial: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="list-policy",
         mcp_servers=list(server_ids),
@@ -235,6 +237,18 @@ async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monk
     stores.object_permission.seed(initial.object_permission_id, initial)
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
+    filter_tools: Final = mcp_operations.filter_tools_by_key_team_permissions
+    fast_filtered: Final = asyncio.Event()
+
+    async def filter_then_signal(
+        *, tools: Sequence[Tool], server_id: str, user_api_key_auth: UserAPIKeyAuth | None
+    ) -> Sequence[Tool]:
+        kept: Final = await filter_tools(tools=list(tools), server_id=server_id, user_api_key_auth=user_api_key_auth)
+        if server_id == "fast":
+            fast_filtered.set()
+        return kept
+
+    monkeypatch.setattr(mcp_operations, "filter_tools_by_key_team_permissions", filter_then_signal)
 
     async def upstream(request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -256,15 +270,16 @@ async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monk
                 },
             )
         assert message["method"] == "tools/list"
-        stores.object_permission.seed(initial.object_permission_id, updated)
+        if request.url.host == "slow.test":
+            async with asyncio.timeout(5):
+                await fast_filtered.wait()
+            stores.object_permission.seed(initial.object_permission_id, updated)
         return httpx2.Response(
             200,
             json={
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "result": {
-                    "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")],
-                },
+                "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")]},
             },
         )
 
@@ -273,7 +288,7 @@ async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monk
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
     for server_id in server_ids:
         manager.registry[server_id] = MCPServer(
-            server_id=server_id, name=server_id, url="https://tools.test/mcp", transport=MCPTransport.http
+            server_id=server_id, name=server_id, url=f"https://{server_id}.test/mcp", transport=MCPTransport.http
         )
     caller: Final = UserAPIKeyAuth(api_key="list-key", team_id=team.team_id)
     caller.via_virtual_key = True
@@ -281,7 +296,10 @@ async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monk
     result: Final = await catalog.list_gateway_catalog(context, ListToolsRequest(), log_list_tools_to_spendlogs=False)
 
     assert isinstance(result, ListToolsResult)
-    assert tuple(sorted(tool.name for tool in result.tools)) == ("alpha-read", "beta-read")
+    assert tuple(sorted(tool.name for tool in result.tools)) == ("fast-read", "fast-write", "slow-read")
+    assert (len(stores.team.lookups), len(stores.object_permission.lookups)) == (3, 3), (
+        "one read to pick the servers, then one per server after that server's fetch"
+    )
 
 
 def page(name: str, cursor: str | None = None, revision: str = "stable") -> ListToolsResult:
